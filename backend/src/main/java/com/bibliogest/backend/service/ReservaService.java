@@ -5,6 +5,7 @@ import com.bibliogest.backend.repository.*;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -12,6 +13,7 @@ import java.time.LocalDateTime;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import jakarta.persistence.LockModeType;
+import java.util.ArrayList;
 import java.util.List;
 
 @Service
@@ -32,6 +34,12 @@ public class ReservaService {
 
     private static final int MAX_RESERVAS = 3;
     private static final int HORAS_RETIRO = 48;
+
+    public record EjemplarRetiro(Long idEjemplar, String codigoInventario, boolean original) {
+        private EjemplarRetiro(Ejemplar ejemplar, boolean original) {
+            this(ejemplar.getIdEjemplar(), ejemplar.getCodigoInventario(), original);
+        }
+    }
 
     public ReservaService(
             ReservaRepository reservas,
@@ -249,8 +257,37 @@ public class ReservaService {
     }
 
 
-    @Transactional
-    public Reserva retirar(Long id, Integer diasPrestamo) {
+    @Transactional(readOnly = true)
+    public List<EjemplarRetiro> ejemplaresParaRetiro(Long id) {
+
+        Reserva reserva = reservas.findById(id)
+            .orElseThrow(() -> new ResponseStatusException(
+                HttpStatus.NOT_FOUND, "Reserva no encontrada"));
+
+        validarReservaParaRetiro(reserva);
+        validarLector(reserva.getUsuario());
+
+        Ejemplar original = reserva.getEjemplar();
+        List<EjemplarRetiro> opciones = new ArrayList<>();
+        if (esElegibleParaRetiro(reserva, original, true)) {
+            opciones.add(new EjemplarRetiro(original, true));
+        }
+
+        var disponibles = ejemplares
+            .findByLibro_IdLibroAndActivoTrueAndEstadoOrderByIdEjemplarAsc(
+                reserva.getLibro().getIdLibro(), "DISPONIBLE");
+
+        for (Ejemplar candidato : disponibles) {
+            if (!candidato.getIdEjemplar().equals(original.getIdEjemplar())
+                    && esElegibleParaRetiro(reserva, candidato, false)) {
+                opciones.add(new EjemplarRetiro(candidato, false));
+            }
+        }
+        return opciones;
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Reserva retirar(Long id, Integer diasPrestamo, Long idEjemplar) {
 
         if (diasPrestamo == null ||
                 diasPrestamo < 1 || diasPrestamo > 30) {
@@ -261,41 +298,46 @@ public class ReservaService {
         }
 
         Reserva reserva = buscarConBloqueo(id);
-
-        exigirEstado(reserva, "APROBADA");
-
-        LocalDateTime ahora = LocalDateTime.now();
-
-        if (reserva.getFechaVencimiento() == null ||
-                !reserva.getFechaVencimiento().isAfter(ahora)) {
-
-            throw conflicto("El plazo de retiro ha vencido");
-        }
+        validarReservaParaRetiro(reserva);
 
         Usuario usuario = usuarios.buscarConBloqueo(
                 reserva.getUsuario().getIdUsuario())
             .orElseThrow(() -> conflicto("Usuario no encontrado"));
 
+        entityManager.refresh(usuario, LockModeType.PESSIMISTIC_WRITE);
         validarLector(usuario);
 
-        if (!Boolean.TRUE.equals(reserva.getLibro().getActivo())) {
+        Long idOriginal = reserva.getEjemplar().getIdEjemplar();
+        Long idElegido = idEjemplar == null ? idOriginal : idEjemplar;
+        boolean mantenerOriginal = idOriginal.equals(idElegido);
+
+        // Reserva y lector primero, luego los ejemplares por ID ascendente.
+        Ejemplar primero = bloquearEjemplarParaRetiro(Math.min(idOriginal, idElegido));
+        Ejemplar segundo = mantenerOriginal ? primero
+            : bloquearEjemplarParaRetiro(Math.max(idOriginal, idElegido));
+        Ejemplar original = idOriginal.equals(primero.getIdEjemplar()) ? primero : segundo;
+        Ejemplar ejemplar = idElegido.equals(primero.getIdEjemplar()) ? primero : segundo;
+
+        // Después de los ejemplares, bloquear solo la fila del libro hasta el commit.
+        if (entityManager.createNativeQuery(
+                "SELECT id_libro FROM libro WHERE id_libro = :id AND activo = TRUE FOR UPDATE")
+                .setParameter("id", reserva.getLibro().getIdLibro()).getResultList().isEmpty()) {
             throw conflicto("El libro no se encuentra activo");
         }
 
-        if (reserva.getEjemplar() == null) {
-            throw conflicto("La reserva no tiene ejemplar asignado");
+        LocalDateTime ahora = LocalDateTime.now();
+        validarPlazoRetiro(reserva, ahora);
+        if (!esElegibleParaRetiro(reserva, ejemplar, mantenerOriginal)) {
+            throw conflicto("El ejemplar seleccionado no está disponible para esta reserva");
         }
 
-        Ejemplar ejemplar = ejemplares.buscarConBloqueo(
-                reserva.getEjemplar().getIdEjemplar())
-            .orElseThrow(() -> conflicto("Ejemplar no encontrado"));
-
-        if (!Boolean.TRUE.equals(ejemplar.getActivo()) ||
-                !"RESERVADO".equals(ejemplar.getEstado()) ||
-                !ejemplar.getLibro().getIdLibro().equals(
-                    reserva.getLibro().getIdLibro())) {
-
-            throw conflicto("El ejemplar reservado no esta disponible");
+        if (!mantenerOriginal) {
+            if ("RESERVADO".equals(original.getEstado())
+                    && original.getLibro().getIdLibro().equals(reserva.getLibro().getIdLibro())
+                    && !tieneOtroCompromiso(reserva, original, true)) {
+                original.setEstado("DISPONIBLE");
+            }
+            reserva.setEjemplar(ejemplar);
         }
 
         Prestamo prestamo = new Prestamo();
@@ -319,6 +361,50 @@ public class ReservaService {
         reserva.setFechaResolucion(ahora);
 
         return guardarYNotificar(reserva);
+    }
+
+    private void validarReservaParaRetiro(Reserva reserva) {
+        exigirEstado(reserva, "APROBADA");
+        validarPlazoRetiro(reserva, LocalDateTime.now());
+        if (!Boolean.TRUE.equals(reserva.getLibro().getActivo())) {
+            throw conflicto("El libro no se encuentra activo");
+        }
+        if (reserva.getEjemplar() == null) {
+            throw conflicto("La reserva no tiene ejemplar asignado");
+        }
+        if (reserva.getPrestamo() != null) {
+            throw conflicto("La reserva ya tiene un prestamo registrado");
+        }
+    }
+
+    private void validarPlazoRetiro(Reserva reserva, LocalDateTime ahora) {
+        if (reserva.getFechaVencimiento() == null ||
+                !reserva.getFechaVencimiento().isAfter(ahora)) {
+            throw conflicto("El plazo de retiro ha vencido");
+        }
+    }
+
+    private Ejemplar bloquearEjemplarParaRetiro(Long id) {
+        Ejemplar ejemplar = ejemplares.buscarConBloqueo(id)
+            .orElseThrow(() -> conflicto("Ejemplar no encontrado"));
+        entityManager.refresh(ejemplar, LockModeType.PESSIMISTIC_WRITE);
+        return ejemplar;
+    }
+
+    private boolean esElegibleParaRetiro(Reserva reserva, Ejemplar ejemplar, boolean original) {
+        return Boolean.TRUE.equals(ejemplar.getActivo())
+            && (original ? "RESERVADO" : "DISPONIBLE").equals(ejemplar.getEstado())
+            && ejemplar.getLibro().getIdLibro().equals(reserva.getLibro().getIdLibro())
+            && !tieneOtroCompromiso(reserva, ejemplar, original);
+    }
+
+    private boolean tieneOtroCompromiso(Reserva reserva, Ejemplar ejemplar, boolean original) {
+        Long idEjemplar = ejemplar.getIdEjemplar();
+        return prestamos.existsByEjemplar_IdEjemplarAndEstado(idEjemplar, "ACTIVO")
+            || (original
+                ? reservas.existsByEjemplar_IdEjemplarAndEstadoAndIdReservaNot(
+                    idEjemplar, "APROBADA", reserva.getIdReserva())
+                : reservas.existsByEjemplar_IdEjemplarAndEstado(idEjemplar, "APROBADA"));
     }
 
     private Reserva guardarYNotificar(Reserva reserva) {

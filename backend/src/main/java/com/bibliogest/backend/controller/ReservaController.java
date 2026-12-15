@@ -23,7 +23,7 @@ public class ReservaController {
 
     public record Rechazo(String motivo) {}
 
-    public record Retiro(Integer diasPrestamo) {}
+    public record Retiro(Integer diasPrestamo, Long idEjemplar) {}
 
     @GetMapping
     public List<Reserva> listar() {
@@ -73,12 +73,19 @@ public class ReservaController {
             id, auth.getName(), administrador);
     }
 
+    @GetMapping("/{id}/ejemplares-retiro")
+    public List<ReservaService.EjemplarRetiro> ejemplaresParaRetiro(
+            @PathVariable Long id) {
+
+        return servicio.ejemplaresParaRetiro(id);
+    }
+
     @PutMapping("/{id}/retirar")
     public Reserva retirar(
             @PathVariable Long id,
             @RequestBody Retiro datos) {
 
         return servicio.retirar(
-            id, datos.diasPrestamo());
+            id, datos.diasPrestamo(), datos.idEjemplar());
     }
 }

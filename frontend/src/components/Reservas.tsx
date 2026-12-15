@@ -1,5 +1,5 @@
 import { API_BASE_URL } from '../apiConfig'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 
 type Reserva = {
     idReserva: number
@@ -32,6 +32,12 @@ type Props = {
     onCambio: () => void
 }
 
+type EjemplarRetiro = {
+    idEjemplar: number
+    codigoInventario: string
+    original: boolean
+}
+
 const API = `${API_BASE_URL}/api/reservas`
 
 const estados = [
@@ -62,6 +68,7 @@ export default function Reservas({
     const [filtro, setFiltro] = useState('TODAS')
     const [busqueda, setBusqueda] = useState('')
     const [revision, setRevision] = useState(0)
+    const [retiro, setRetiro] = useState<Reserva | null>(null)
 
     useEffect(() => {
 
@@ -125,25 +132,6 @@ export default function Reservas({
             datos = { motivo }
         }
 
-        if (accion === 'retirar') {
-            const valor = window.prompt(
-                'Duración del préstamo en días (1 a 30):', '7'
-            )
-
-            if (valor === null) return
-
-            const diasPrestamo = Number(valor)
-
-            if (!Number.isInteger(diasPrestamo) ||
-                diasPrestamo < 1 || diasPrestamo > 30) {
-
-                setError('Ingresá una cantidad válida de días.')
-                return
-            }
-
-            datos = { diasPrestamo }
-        }
-
         if (!window.confirm(
             `¿Confirmás ${accion} la reserva #${reserva.idReserva}?`
         )) return
@@ -176,17 +164,7 @@ export default function Reservas({
 
             const actualizada: Reserva = await respuesta.json()
 
-            setReservas(anteriores =>
-                anteriores.map(r =>
-                    r.idReserva === actualizada.idReserva
-                        ? actualizada
-                        : r
-                )
-            )
-
-            setMensaje('Operación realizada correctamente.')
-            onCambio()
-            setRevision(v => v + 1)
+            registrarCambio(actualizada)
 
         } catch (e) {
             setError(
@@ -195,6 +173,19 @@ export default function Reservas({
         } finally {
             setProcesando(null)
         }
+    }
+
+    const registrarCambio = (actualizada: Reserva) => {
+        setReservas(anteriores =>
+            anteriores.map(r =>
+                r.idReserva === actualizada.idReserva
+                    ? actualizada
+                    : r
+            )
+        )
+        setMensaje('Operación realizada correctamente.')
+        onCambio()
+        setRevision(v => v + 1)
     }
 
     const visibles = reservas.filter(r => {
@@ -409,7 +400,11 @@ export default function Reservas({
                                     <button
                                         className="bg-reserva-boton"
                                         disabled={procesando !== null}
-                                        onClick={() => operar(r, 'retirar')}
+                                        onClick={() => {
+                                            setMensaje('')
+                                            setError('')
+                                            setRetiro(r)
+                                        }}
                                     >
                                         Registrar retiro
                                     </button>
@@ -430,6 +425,207 @@ export default function Reservas({
                     ))}
                 </div>
             )}
+            {administrador && retiro && (
+                <DialogoRetiro
+                    reserva={retiro}
+                    autorizacion={autorizacion}
+                    onCerrar={() => setRetiro(null)}
+                    onRetiro={actualizada => {
+                        setRetiro(null)
+                        registrarCambio(actualizada)
+                    }}
+                />
+            )}
         </section>
+    )
+}
+
+function DialogoRetiro({
+    reserva, autorizacion, onCerrar, onRetiro
+}: {
+    reserva: Reserva
+    autorizacion: string
+    onCerrar: () => void
+    onRetiro: (reserva: Reserva) => void
+}) {
+    const dialogo = useRef<HTMLDialogElement>(null)
+    const confirmando = useRef(false)
+    const [opciones, setOpciones] = useState<EjemplarRetiro[]>([])
+    const [idEjemplar, setIdEjemplar] = useState('')
+    const [dias, setDias] = useState('7')
+    const [cargando, setCargando] = useState(true)
+    const [enviando, setEnviando] = useState(false)
+    const [errorConsulta, setErrorConsulta] = useState('')
+    const [errorRetiro, setErrorRetiro] = useState('')
+    const [revision, setRevision] = useState(0)
+    const ruta = `${API}/${reserva.idReserva}`
+
+    useEffect(() => {
+        const elemento = dialogo.current
+        elemento?.showModal()
+        return () => elemento?.close()
+    }, [])
+
+    useEffect(() => {
+        const controlador = new AbortController()
+
+        const cargar = async () => {
+            try {
+                const respuesta = await fetch(`${ruta}/ejemplares-retiro`, {
+                    headers: { Authorization: autorizacion },
+                    cache: 'no-store',
+                    signal: controlador.signal
+                })
+                if (!respuesta.ok) {
+                    throw new Error(respuesta.status === 409
+                        ? 'La reserva ya no está habilitada para retirar.'
+                        : 'No se pudieron consultar los ejemplares para el retiro.')
+                }
+                const disponibles: EjemplarRetiro[] = await respuesta.json()
+                if (controlador.signal.aborted) return
+
+                setOpciones(disponibles)
+                if (revision === 0) {
+                    const original = disponibles.find(e => e.original)
+                    setIdEjemplar(original ? String(original.idEjemplar) : '')
+                }
+            } catch (e) {
+                if (!controlador.signal.aborted) {
+                    setErrorConsulta(e instanceof Error ? e.message : 'Error de conexión.')
+                }
+            } finally {
+                if (!controlador.signal.aborted) setCargando(false)
+            }
+        }
+
+        void cargar()
+        return () => controlador.abort()
+    }, [ruta, autorizacion, revision])
+
+    const cerrar = () => {
+        if (!confirmando.current) onCerrar()
+    }
+
+    const confirmar = async (e: FormEvent<HTMLFormElement>) => {
+        e.preventDefault()
+        if (confirmando.current || cargando ||
+            !opciones.some(opcion => String(opcion.idEjemplar) === idEjemplar)) return
+
+        confirmando.current = true
+        setEnviando(true)
+        setErrorRetiro('')
+
+        try {
+            const respuesta = await fetch(`${ruta}/retirar`, {
+                method: 'PUT',
+                headers: {
+                    Authorization: autorizacion,
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    diasPrestamo: Number(dias),
+                    idEjemplar: Number(idEjemplar)
+                })
+            })
+            if (respuesta.status === 409) {
+                setErrorRetiro('El ejemplar o la reserva ya no están disponibles. Volvé a elegir un ejemplar si hay opciones.')
+                setIdEjemplar('')
+                setOpciones([])
+                setErrorConsulta('')
+                setCargando(true)
+                setRevision(v => v + 1)
+                return
+            }
+            if (!respuesta.ok) {
+                const detalle = await respuesta.json().catch(() => ({}))
+                throw new Error(detalle.message || 'No se pudo registrar el retiro.')
+            }
+
+            const actualizada: Reserva = await respuesta.json()
+            onRetiro(actualizada)
+        } catch (e) {
+            setErrorRetiro(e instanceof Error ? e.message : 'Error de conexión.')
+        } finally {
+            confirmando.current = false
+            setEnviando(false)
+        }
+    }
+
+    return (
+        <dialog
+            ref={dialogo}
+            className="bg-ficha-modal"
+            aria-labelledby="titulo-retiro"
+            onCancel={e => {
+                e.preventDefault()
+                cerrar()
+            }}
+        >
+            <form className="bg-ficha-interior" onSubmit={confirmar}>
+                <h3 id="titulo-retiro">Registrar retiro de la reserva #{reserva.idReserva}</h3>
+
+                {errorRetiro && <p className="bg-reserva-error" role="alert">{errorRetiro}</p>}
+                {errorConsulta && <p className="bg-reserva-error" role="alert">{errorConsulta}</p>}
+                {cargando && <p role="status">Consultando ejemplares…</p>}
+                {!cargando && !errorConsulta && opciones.length === 0 && (
+                    <p role="status">No hay ejemplares elegibles para este retiro.</p>
+                )}
+                {!cargando && !errorConsulta && reserva.ejemplar &&
+                    !opciones.some(opcion => opcion.original) && (
+                    <p>Ejemplar originalmente reservado: {reserva.ejemplar.codigoInventario}</p>
+                )}
+
+                <div className="bg-reservas-filtros">
+                    <label>
+                        Ejemplar a entregar{' '}
+                        <select
+                            required
+                            value={idEjemplar}
+                            disabled={cargando || enviando || opciones.length === 0}
+                            onChange={e => setIdEjemplar(e.target.value)}
+                        >
+                            <option value="" disabled>Elegí un ejemplar</option>
+                            {opciones.map(opcion => (
+                                <option key={opcion.idEjemplar} value={opcion.idEjemplar}>
+                                    {opcion.codigoInventario}{opcion.original ? ' (reservado originalmente)' : ''}
+                                </option>
+                            ))}
+                        </select>
+                    </label>
+
+                    <label>
+                        Duración del préstamo en días{' '}
+                        <input
+                            type="number"
+                            min={1}
+                            max={30}
+                            step={1}
+                            required
+                            value={dias}
+                            disabled={enviando}
+                            onChange={e => setDias(e.target.value)}
+                        />
+                    </label>
+                </div>
+
+                <div className="bg-reserva-acciones">
+                    <button
+                        type="submit"
+                        className="bg-reserva-boton"
+                        disabled={!idEjemplar || cargando || enviando}
+                    >
+                        {enviando ? 'Registrando retiro…' : 'Confirmar retiro'}
+                    </button>
+                    <button
+                        type="button"
+                        className="bg-reserva-secundario"
+                        disabled={enviando}
+                        onClick={cerrar}
+                    >
+                        Cancelar
+                    </button>
+                </div>
+            </form>
+        </dialog>
     )
 }
