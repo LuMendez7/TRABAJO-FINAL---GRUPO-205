@@ -40,6 +40,10 @@ public interface ReservaRepository
         String estado
     );
 
+    boolean existsByEjemplar_IdEjemplarAndEstadoAndIdReservaNot(
+        Long idEjemplar, String estado, Long idReserva
+    );
+
     List<Reserva> findByEstadoAndFechaVencimientoLessThanEqual(
         String estado,
         LocalDateTime fecha

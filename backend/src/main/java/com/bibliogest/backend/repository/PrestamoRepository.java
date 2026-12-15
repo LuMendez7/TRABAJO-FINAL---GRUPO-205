@@ -11,4 +11,6 @@ public interface PrestamoRepository extends JpaRepository<Prestamo, Long> {
     List<Prestamo> findByUsuario_Email(String email);
 
     List<Prestamo> findByEstado(String estado);
+
+    boolean existsByEjemplar_IdEjemplarAndEstado(Long idEjemplar, String estado);
 }
