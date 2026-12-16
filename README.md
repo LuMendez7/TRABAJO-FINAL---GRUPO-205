@@ -864,3 +864,17 @@ El cierre de sesión solicita la invalidación del token al servidor. Si falla l
 Los servicios gratuitos de Render pueden suspenderse por inactividad.
 
 El despliegue está orientado a la demostración académica del Trabajo Final Integrador.
+
+---
+
+## Entrega final – Trabajo Final Integrador
+
+- **Proyecto:** BiblioGest – Sistema de Gestión Bibliotecaria.
+- **Grupo:** 205.
+- **Año:** 2026.
+
+### Documentación y demostración
+
+- [Informe Final del Proyecto (PDF)](docs/Informe_Final_BiblioGest.pdf)
+- [Video explicativo y demostración del sistema](https://drive.google.com/file/d/1I8aXuWx83mq0RfWRhPy-SSBDuVMnJd1Z/view?usp=sharing)
+- [Acceso a BiblioGest online](https://bibliogest-frontend.onrender.com/)
