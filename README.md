@@ -876,5 +876,5 @@ El despliegue está orientado a la demostración académica del Trabajo Final In
 ### Documentación y demostración
 
 - [Informe Final del Proyecto (PDF)](docs/Informe_Final_BiblioGest.pdf)
-- [Video explicativo y demostración del sistema](https://drive.google.com/file/d/1I8aXuWx83mq0RfWRhPy-SSBDuVMnJd1Z/view?usp=sharing)
+- [Video explicativo y demostración del sistema](https://youtu.be/wrtRNOu8F6w)
 - [Acceso a BiblioGest online](https://bibliogest-frontend.onrender.com/)
